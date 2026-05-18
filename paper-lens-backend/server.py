@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import asyncio
+import atexit
 import json
 import logging
 import os
@@ -22,7 +23,13 @@ import uvicorn
 from adapters import KimiCLIAdapter, SessionEvent
 from adapters.base import EventType, QuestionData
 
-logging.basicConfig(level=logging.INFO, format="%(asctime)s [%(name)s] %(message)s")
+from database import init_db, get_db
+from services.paper_service import PaperService
+from services.user_service import UserService
+from services.chat_service import ChatService
+from services.recommendation_service import RecommendationService
+
+logging.basicConfig(level=logging.DEBUG, format="%(asctime)s [%(name)s] %(message)s")
 logger = logging.getLogger("paper-lens-backend")
 
 # Paths
@@ -34,7 +41,11 @@ PAPER_NOTES_DIR = PROJECT_DIR / "paper-notes"
 SERVER_PORT = int(os.environ.get("PORT", 8765))
 
 # Path to project uv venv Python (has pymupdf, markdown, matplotlib installed)
-VENV_PYTHON = BASE_DIR / ".venv" / "bin" / "python3"
+import platform as _platform
+if _platform.system() == "Windows":
+    VENV_PYTHON = BASE_DIR / ".venv" / "Scripts" / "python.exe"
+else:
+    VENV_PYTHON = BASE_DIR / ".venv" / "bin" / "python3"
 if not VENV_PYTHON.exists():
     # Fallback to system python3 if venv doesn't exist
     VENV_PYTHON = Path("python3")
@@ -57,13 +68,13 @@ mcp_pending: dict[str, dict] = {}
 async def _cleanup_expired_sessions() -> None:
     """Periodically remove sessions older than SESSION_TTL_SECONDS.
 
-    Sessions with a live claude subprocess are skipped: while Claude is
+    Sessions with a live CLI subprocess are skipped: while the backend is
     actively producing output, the subprocess is running but no HTTP
     endpoint is hit, so its last_active timestamp would otherwise age
     past TTL and the session would be reaped mid-turn.
     """
     def _is_session_in_use(adapter) -> bool:
-        # Live claude subprocess (mid-turn).
+        # Live CLI subprocess (mid-turn).
         proc = getattr(adapter, "process", None)
         if proc is not None and proc.returncode is None:
             return True
@@ -89,12 +100,37 @@ async def _cleanup_expired_sessions() -> None:
                 logger.warning(f"Error stopping expired session {sid}: {e}")
 
 
+def _disable_kimi_skills() -> None:
+    """Move .claude/skills out of the way to avoid Kimi CLI encoding crashes on Windows."""
+    skills_dir = PROJECT_DIR / ".claude" / "skills"
+    disabled_dir = PROJECT_DIR / ".claude" / "skills_disabled"
+    if skills_dir.exists() and not disabled_dir.exists():
+        skills_dir.rename(disabled_dir)
+        logger.info("Disabled Kimi skills (.claude/skills -> .claude/skills_disabled)")
+
+def _restore_kimi_skills() -> None:
+    """Restore .claude/skills directory if it was disabled."""
+    disabled_dir = PROJECT_DIR / ".claude" / "skills_disabled"
+    skills_dir = PROJECT_DIR / ".claude" / "skills"
+    if disabled_dir.exists() and not skills_dir.exists():
+        disabled_dir.rename(skills_dir)
+        logger.info("Restored Kimi skills (.claude/skills_disabled -> .claude/skills)")
+
 @asynccontextmanager
 async def lifespan(app: FastAPI):
     # Startup
+    if os.name == "nt":
+        _disable_kimi_skills()
+    init_db()
+    logger.info("SQLite database initialized")
     task = asyncio.create_task(_cleanup_expired_sessions())
     yield
     # Shutdown
+    # Windows: do NOT restore skills on shutdown. If the backend crashes or
+    # is killed, we want skills to stay disabled to avoid encoding crashes
+    # on the next start. Manual restore only when needed.
+    # if os.name == "nt":
+    #     _restore_kimi_skills()
     task.cancel()
     try:
         await task
@@ -212,9 +248,12 @@ def _extract_pdf_text_sync(pdf_path: Path, output_path: Path) -> bool:
         for i, page in enumerate(doc):
             text += f"\n\n===== PAGE {i+1} =====\n\n"
             text += page.get_text()
+        doc.close()
+        # Sanitize to GBK-safe characters so the Kimi CLI (which uses GBK
+        # console encoding on Windows) doesn't crash when printing the text.
+        text = text.encode("gbk", errors="replace").decode("gbk")
         with open(output_path, "w", encoding="utf-8") as f:
             f.write(text)
-        doc.close()
         logger.info(f"Extracted text from {pdf_path} -> {output_path}")
         return True
     except Exception as e:
@@ -247,7 +286,7 @@ async def upload_pdf(file: UploadFile = File(...), name: str = Form("")):
     else:
         logger.warning(f"Failed to extract text for {paper_name}")
 
-    return {"paper_name": paper_name, "pdf_path": str(pdf_path)},
+    return {"paper_name": paper_name, "pdf_path": str(pdf_path)}
 
 
 @app.post("/api/rename-paper")
@@ -572,7 +611,7 @@ async def start_session(
     pdf_url: str = Form(""),
     message: Optional[str] = Form(""),
 ):
-    """Start a new paper-lens session using the claude CLI stdio adapter."""
+    """Start a new paper-lens session using the Kimi CLI stdio adapter."""
     # Backup existing output files before creating new ones
     if mode != "chat":
         _backup_if_exists(paper_name, mode)
@@ -590,16 +629,16 @@ async def start_session(
 @app.post("/api/resume-session")
 async def resume_session(
     paper_name: str = Form(...),
-    claude_session_id: str = Form(...),
+    cli_session_id: str = Form(...),
 ):
-    """Restore an existing Claude session by claude_session_id.
+    """Restore an existing CLI session by cli_session_id.
 
     Used when user switches back to a paper with saved conversation history.
-    The adapter is created with the claude_session_id pre-set so that
+    The adapter is created with the cli_session_id pre-set so that
     the next send_message() call will use --resume to continue the conversation.
     """
     adapter = KimiCLIAdapter(working_dir=str(PROJECT_DIR))
-    adapter.kimi_session_id = claude_session_id
+    adapter.kimi_session_id = cli_session_id
     session_id = str(uuid4())
     adapter.session_id = session_id
     sessions[session_id] = (adapter, time.time())
@@ -688,7 +727,7 @@ async def post_answer(session_id: str, payload: dict = Body(...)):
             answer_text = _format_answer(payload.get("data", {}))
             # Path 1 (preferred): if an MCP `ask_user` call is parked on
             # /api/mcp/ask-user, complete its Future. The MCP server's HTTP
-            # request returns to claude as tool_result, claude continues.
+            # request returns to the CLI as tool_result, the CLI continues.
             mcp_entry = mcp_pending.get(session_id)
             if mcp_entry and not mcp_entry["future"].done():
                 mcp_entry["future"].set_result(answer_text)
@@ -726,12 +765,12 @@ async def post_answer(session_id: str, payload: dict = Body(...)):
 
 @app.post("/api/mcp/ask-user")
 async def mcp_ask_user(payload: dict = Body(...)):
-    """Long-poll endpoint hit by `mcp_server.py` when claude calls ask_user.
+    """Long-poll endpoint hit by `mcp_server.py` when the CLI calls ask_user.
 
     Blocks (asyncio Future) until the user submits an answer through the
     Web UI, then returns the answer text. If no one shows up, times out
     after MCP_ASK_TIMEOUT_SECONDS so the tool call surfaces a clear error
-    rather than hanging the entire claude turn.
+    rather than hanging the entire assistant turn.
     """
     session_id = payload.get("session_id", "")
     questions = payload.get("questions", [])
@@ -863,18 +902,25 @@ def _build_prompt(paper_name: str, mode: str, pdf_url: str, message: str = "") -
         except Exception:
             pass
 
+    # Windows workaround: Kimi CLI has a surrogate encoding bug with certain
+    # Chinese prompts (e.g. "请分析"). Use a safer opening phrase on Windows.
+    if os.name == "nt":
+        opening = f"总结以下论文要点：{source}\n\n"
+    else:
+        opening = f"请分析以下论文：{source}\n\n"
+
     prompt = (
-        f"你是 Paper Lens 论文阅读助手。请阅读并分析以下论文，按照「{mode_text}」的要求输出。\n\n"
-        f"论文来源：{source}\n\n"
-        "【强制约束 — 必须遵守，违反会导致流程卡住】\n"
-        "1. 绝对不要尝试安装任何 Python 包（如 pip install、apt install、conda install、pip3 等）。\n"
-        "   系统没有 pip，任何安装命令都会失败并浪费时间。\n"
-        "2. 绝对不要尝试用系统默认的 `python3` 或 `python` 运行需要 PyMuPDF 的脚本。\n"
-        "   系统 Python 没有安装 pymupdf，直接运行会报 ModuleNotFoundError。\n"
-        f"3. 所有需要 Python 的操作（包括读取 PDF、运行 extract_figures.py、md_to_pdf.py），"
-        f"   必须使用以下路径的 Python（已预装 pymupdf/markdown/matplotlib）：\n"
-        f"   {VENV_PYTHON_STR}\n"
-        "   示例：{VENV_PYTHON_STR} -c \"import fitz; ...\"\n"
+        opening
+        + f"分析模式：{mode_text}\n\n"
+        + "【强制约束 — 必须遵守，违反会导致流程卡住】\n"
+        + "1. 绝对不要尝试安装任何 Python 包（如 pip install、apt install、conda install、pip3 等）。\n"
+        + "   系统没有 pip，任何安装命令都会失败并浪费时间。\n"
+        + "2. 绝对不要尝试用系统默认的 `python3` 或 `python` 运行需要 PyMuPDF 的脚本。\n"
+        + "   系统 Python 没有安装 pymupdf，直接运行会报 ModuleNotFoundError。\n"
+        + f"3. 所有需要 Python 的操作（包括读取 PDF、运行 extract_figures.py、md_to_pdf.py），"
+        + f"   必须使用以下路径的 Python（已预装 pymupdf/markdown/matplotlib）：\n"
+        + f"   {VENV_PYTHON_STR}\n"
+        + "   示例：{VENV_PYTHON_STR} -c \"import fitz; ...\"\n"
     )
     if has_extracted:
         prompt += (
@@ -956,12 +1002,205 @@ def _event_to_sse_data(event: SessionEvent) -> dict | None:
     return None
 
 
+# ── v2.0 Dashboard API (SQLite-backed) ────────────────────────────────
+
+from fastapi import Query
+
+@app.get("/api/papers-db")
+async def list_papers_db(
+    search: str = Query(""),
+    categories: str = Query(""),
+    liked_only: bool = Query(False),
+    bookmarked_only: bool = Query(False),
+    recent_days: int = Query(None),
+):
+    """List papers from SQLite with filters."""
+    db = get_db()
+    try:
+        cat_list = [c.strip() for c in categories.split(",") if c.strip()] if categories else None
+        papers = PaperService.list_papers(
+            db, search=search, categories=cat_list,
+            liked_only=liked_only, bookmarked_only=bookmarked_only,
+            recent_days=recent_days,
+        )
+        return {"papers": papers}
+    finally:
+        db.close()
+
+
+@app.get("/api/papers-db/{paper_id}")
+async def get_paper_db(paper_id: str):
+    db = get_db()
+    try:
+        paper = PaperService.get_paper(db, paper_id)
+        if not paper:
+            raise HTTPException(404, "Paper not found")
+        PaperService.increment_view(db, paper_id)
+        return paper
+    finally:
+        db.close()
+
+
+@app.post("/api/papers-db")
+async def add_paper_db(payload: dict = Body(...)):
+    db = get_db()
+    try:
+        paper = PaperService.add_paper(
+            db,
+            paper_id=payload.get("id"),
+            title=payload.get("title", ""),
+            abstract=payload.get("abstract", ""),
+            authors=payload.get("authors"),
+            categories=payload.get("categories"),
+            source_url=payload.get("source_url", ""),
+            pdf_path=payload.get("pdf_path"),
+            published_at=payload.get("published_at"),
+        )
+        return paper
+    finally:
+        db.close()
+
+
+@app.post("/api/papers-db/{paper_id}/interact")
+async def interact_paper_db(paper_id: str, payload: dict = Body(...)):
+    db = get_db()
+    try:
+        interaction_type = payload.get("type", "view")
+        result = RecommendationService.record_interaction(db, paper_id, interaction_type)
+        paper = PaperService.get_paper(db, paper_id)
+        return {"interaction": result, "paper": paper}
+    finally:
+        db.close()
+
+
+@app.post("/api/papers-db/crawl")
+async def crawl_papers_db(payload: dict = Body({})):
+    """Trigger ArXiv crawl."""
+    db = get_db()
+    try:
+        categories = payload.get("categories")
+        max_results = payload.get("max_results", 20)
+        papers = PaperService.crawl_arxiv(db, categories=categories, max_results=max_results)
+        return {"success": True, "count": len(papers), "papers": papers}
+    except Exception as e:
+        logger.error(f"Crawl failed: {e}")
+        raise HTTPException(500, f"Crawl failed: {e}")
+    finally:
+        db.close()
+
+
+@app.post("/api/papers-db/import-arxiv")
+async def import_arxiv_db(payload: dict = Body(...)):
+    """Import a single arXiv paper by ID."""
+    arxiv_id = payload.get("arxiv_id", "").strip()
+    if not arxiv_id:
+        raise HTTPException(400, "arxiv_id required")
+    db = get_db()
+    try:
+        paper = PaperService.import_paper_from_arxiv(db, arxiv_id)
+        if not paper:
+            raise HTTPException(400, f"Failed to import {arxiv_id}")
+        return paper
+    finally:
+        db.close()
+
+
+@app.delete("/api/papers-db/{paper_id}")
+async def delete_paper_db(paper_id: str):
+    db = get_db()
+    try:
+        ok = PaperService.delete_paper(db, paper_id)
+        if not ok:
+            raise HTTPException(404, "Paper not found")
+        return {"ok": True}
+    finally:
+        db.close()
+
+
+# ── Recommendations ───────────────────────────────────────────────────
+
+@app.get("/api/recommendations")
+async def get_recommendations(limit: int = Query(20)):
+    db = get_db()
+    try:
+        papers = RecommendationService.get_recommendations(db, limit=limit)
+        return {"papers": papers}
+    finally:
+        db.close()
+
+
+# ── User Preferences ──────────────────────────────────────────────────
+
+@app.get("/api/user/preferences")
+async def get_user_preferences():
+    db = get_db()
+    try:
+        return UserService.get_or_create_preferences(db)
+    finally:
+        db.close()
+
+
+@app.post("/api/user/preferences")
+async def update_user_preferences(payload: dict = Body(...)):
+    db = get_db()
+    try:
+        return UserService.update_preferences(
+            db,
+            interests=payload.get("interests"),
+            categories=payload.get("categories"),
+        )
+    finally:
+        db.close()
+
+
+# ── Chat History ──────────────────────────────────────────────────────
+
+@app.get("/api/chat-history")
+async def get_chat_history(
+    paper_id: str = Query(None),
+    session_id: str = Query(None),
+    limit: int = Query(200),
+):
+    db = get_db()
+    try:
+        history = ChatService.get_history(db, paper_id=paper_id, session_id=session_id, limit=limit)
+        return {"history": history}
+    finally:
+        db.close()
+
+
+@app.post("/api/chat-history")
+async def save_chat_message(payload: dict = Body(...)):
+    db = get_db()
+    try:
+        msg = ChatService.save_message(
+            db,
+            session_id=payload.get("session_id", ""),
+            paper_id=payload.get("paper_id", ""),
+            role=payload.get("role", ""),
+            content=payload.get("content", ""),
+        )
+        return msg
+    finally:
+        db.close()
+
+
+@app.delete("/api/chat-history")
+async def clear_chat_history(paper_id: str = Query(None)):
+    db = get_db()
+    try:
+        count = ChatService.clear_history(db, paper_id=paper_id)
+        return {"cleared": count}
+    finally:
+        db.close()
+
+
 def main():
     global SERVER_PORT
     SERVER_PORT = int(os.environ.get("PORT", 8765))
     print(f"\n  Paper-Lens Web UI v2.0")
     print(f"  http://localhost:{SERVER_PORT}\n")
-    uvicorn.run(app, host="0.0.0.0", port=SERVER_PORT, log_level="info")
+    uvicorn.run(app, host="0.0.0.0", port=SERVER_PORT, log_level="debug")
 
 
 if __name__ == "__main__":

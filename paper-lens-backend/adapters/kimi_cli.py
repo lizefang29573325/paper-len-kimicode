@@ -18,6 +18,7 @@ import json
 import logging
 import os
 import re
+import sys
 from pathlib import Path
 from typing import AsyncIterator
 from uuid import uuid4
@@ -29,8 +30,31 @@ logger = logging.getLogger(__name__)
 # Path to our MCP server, sibling of this file's parent (paper-lens-backend/).
 _MCP_SERVER_PATH = str(Path(__file__).resolve().parent.parent / "mcp_server.py")
 
+def _discover_kimi_cli() -> str:
+    """Auto-discover Kimi CLI executable path."""
+    # 1. Environment variable override
+    env_path = os.environ.get("KIMI_CLI_PATH", "")
+    if env_path and Path(env_path).exists():
+        return env_path
+
+    # 2. Windows: common VS Code installation paths
+    if os.name == "nt":
+        home = Path.home()
+        candidates = [
+            home / "AppData" / "Roaming" / "Code" / "User" / "globalStorage" / "moonshot-ai.kimi-code" / "bin" / "kimi" / "kimi.exe",
+            home / ".vscode" / "extensions" / "moonshot-ai.kimi-code-0.5.10-win32-x64" / "bin" / "uv-wrapper" / "kimi",
+        ]
+        for c in candidates:
+            if c.exists():
+                return str(c)
+
+    # 3. Fallback to PATH lookup
+    return "kimi"
+
+
 # Kimi CLI binary path (discovered at runtime)
-_KIMI_CLI_PATH = os.environ.get("KIMI_CLI_PATH", "kimi")
+_KIMI_CLI_PATH = _discover_kimi_cli()
+logger.info(f"Kimi CLI path: {_KIMI_CLI_PATH}")
 
 
 class KimiCLIAdapter(SessionInterface):
@@ -68,26 +92,36 @@ class KimiCLIAdapter(SessionInterface):
 
     async def _spawn_kimi(self, message: str, resume: bool = False) -> None:
         backend_port = int(os.environ.get("PORT", 8765))
-        mcp_config = {
-            "mcpServers": {
-                "paper_lens": {
-                    "command": "python3",
-                    "args": [_MCP_SERVER_PATH],
-                    "env": {
-                        "PAPER_LENS_SESSION_ID": self.session_id or "",
-                        "PAPER_LENS_BACKEND": f"http://localhost:{backend_port}",
-                    },
-                }
-            }
-        }
-
+        # Windows doesn't have 'python3' command; use sys.executable
+        python_cmd = sys.executable if os.name == "nt" else "python3"
+        mcp_server_path = _MCP_SERVER_PATH
+        if os.name == "nt":
+            # Use forward slashes so JSON doesn't need backslash escaping,
+            # which gets mangled by Windows cmdline argument parsing (\\ -> \).
+            python_cmd = python_cmd.replace("\\", "/")
+            mcp_server_path = mcp_server_path.replace("\\", "/")
         cmd = [
             _KIMI_CLI_PATH,
             "--print",
             "--output-format", "stream-json",
-            "--mcp-config", json.dumps(mcp_config, ensure_ascii=False),
-            # Note: kimi --print auto-approves tools; we rely on MCP for AskUserQuestion.
         ]
+        # Windows: MCP config causes kimi to hang when spawning the MCP
+        # subprocess. Disable MCP on Windows for now.
+        # Linux/macOS: keep MCP for AskUserQuestion support.
+        if os.name != "nt":
+            mcp_config = {
+                "mcpServers": {
+                    "paper_lens": {
+                        "command": python_cmd,
+                        "args": [mcp_server_path],
+                        "env": {
+                            "PAPER_LENS_SESSION_ID": self.session_id or "",
+                            "PAPER_LENS_BACKEND": f"http://localhost:{backend_port}",
+                        },
+                    }
+                }
+            }
+            cmd.extend(["--mcp-config", json.dumps(mcp_config, ensure_ascii=False)])
         if resume and self.kimi_session_id:
             cmd.extend(["--resume", self.kimi_session_id])
 
@@ -96,23 +130,69 @@ class KimiCLIAdapter(SessionInterface):
         # Cancel any previous reader before starting a new turn
         await self._cleanup_process()
 
-        self.process = await asyncio.create_subprocess_exec(
-            *cmd,
-            stdin=asyncio.subprocess.PIPE,
-            stdout=asyncio.subprocess.PIPE,
-            stderr=asyncio.subprocess.PIPE,
-            cwd=self.working_dir,
-        )
+        if os.name == "nt":
+            # Windows: asyncio PIPE stdin causes kimi to hang / not read.
+            # Workaround: use create_subprocess_exec (avoids CMD quoting issues)
+            # with an open file object passed as stdin (avoids PIPE).
+            import subprocess as _sp
+            import tempfile
 
-        # Send message via stdin (text mode for kimi --print)
-        stdin_line = (message + "\n").encode("utf-8")
-        try:
-            self.process.stdin.write(stdin_line)
-            await self.process.stdin.drain()
-            self.process.stdin.close()
-        except (BrokenPipeError, ConnectionResetError) as e:
-            logger.warning(f"stdin write failed (kimi likely exited): {e}")
+            # Write prompt to temp file.
+            # Windows: Kimi CLI's stdin is decoded with the system codepage (GBK
+            # on Chinese Windows) regardless of PYTHONIOENCODING, so we MUST use
+            # GBK here.  Characters not supported by GBK (e.g. emoji) are replaced
+            # with '?'.
+            # Sanitize message to GBK-safe chars: Kimi CLI (PyInstaller) uses
+            # the system codepage (GBK) internally and crashes on unencodable chars.
+            safe_message = message.encode("gbk", errors="replace").decode("gbk")
+            with tempfile.NamedTemporaryFile(
+                mode='w', suffix='.txt', delete=False, encoding='gbk', errors='replace'
+            ) as f:
+                f.write(safe_message + "\n")
+                f.flush()
+                input_file = f.name
 
+            # Pass open file as stdin so kimi reads from real file handle.
+            # Keep the file object alive until process ends.
+            self._stdin_file = open(input_file, 'r', encoding='gbk')
+            # Force UTF-8 for stdio via PYTHONUTF8=1.  PYTHONIOENCODING alone
+            # is ignored by the PyInstaller-packaged kimi executable on Windows.
+            # PYTHONUTF8=1 enables the UTF-8 mode for stdio, locale, and
+            # filesystem encoding.  On modern Windows (10 1903+) NTFS filenames
+            # are UTF-16 and the W-API is used, so UTF-8 mode is safe.
+            # Do NOT set PYTHONLEGACYWINDOWSSTDIO at all; any non-empty value
+            # enables legacy code-page mode (GBK) which breaks stdout.
+            env = os.environ.copy()
+            env["PYTHONUTF8"] = "1"
+            env["PYTHONIOENCODING"] = "utf-8"
+            env.pop("PYTHONLEGACYWINDOWSSTDIO", None)
+            self.process = await asyncio.create_subprocess_exec(
+                *cmd,
+                stdin=self._stdin_file,
+                stdout=asyncio.subprocess.PIPE,
+                stderr=asyncio.subprocess.PIPE,
+                cwd=self.working_dir,
+                creationflags=_sp.CREATE_NO_WINDOW,
+                env=env,
+            )
+        else:
+            self.process = await asyncio.create_subprocess_exec(
+                *cmd,
+                stdin=asyncio.subprocess.PIPE,
+                stdout=asyncio.subprocess.PIPE,
+                stderr=asyncio.subprocess.PIPE,
+                cwd=self.working_dir,
+            )
+            # Send message via stdin
+            stdin_line = (message + "\n").encode("utf-8")
+            try:
+                self.process.stdin.write(stdin_line)
+                await self.process.stdin.drain()
+                self.process.stdin.close()
+            except (BrokenPipeError, ConnectionResetError) as e:
+                logger.warning(f"stdin write failed (kimi likely exited): {e}")
+
+        logger.info(f"Process started: pid={self.process.pid}")
         self._reader_task = asyncio.create_task(self._read_output())
 
     async def _read_output(self) -> None:
@@ -120,26 +200,62 @@ class KimiCLIAdapter(SessionInterface):
         if not self.process or not self.process.stdout:
             return
 
+        async def _read_stderr() -> str:
+            """Consume stderr concurrently so the OS pipe buffer never blocks Kimi."""
+            try:
+                data = await self.process.stderr.read()
+                try:
+                    return data.decode("utf-8").strip()
+                except UnicodeDecodeError:
+                    return data.decode("gbk", errors="replace").strip()
+            except Exception:
+                return ""
+
+        stderr_task = asyncio.create_task(_read_stderr())
+        stderr_text = ""
+        _input_chars = 0   # tool results (input to model)
+        _output_chars = 0  # assistant text (output from model)
+
         try:
-            stdout_lines = []
-            async for line in self.process.stdout:
-                line = line.decode("utf-8").strip()
+            async for raw_line in self.process.stdout:
+                try:
+                    line = raw_line.decode("utf-8").strip()
+                except UnicodeDecodeError:
+                    try:
+                        line = raw_line.decode("gbk", errors="replace").strip()
+                    except Exception:
+                        line = raw_line.decode("utf-8", errors="replace").strip()
                 if not line:
                     continue
-                stdout_lines.append(line)
+                logger.debug(f"kimi stdout: {line[:200]}")
+
+                # Check for error messages (non-JSON) in stdout
+                if line.startswith("Unknown error:") or "Error serializing to JSON" in line:
+                    logger.error(f"Kimi internal error: {line}")
+                    await self._event_queue.put(
+                        SessionEvent(type=EventType.ERROR, data=line)
+                    )
+                    continue
+
                 try:
                     data = json.loads(line)
                 except json.JSONDecodeError:
                     logger.warning(f"Non-JSON stdout: {line[:100]}")
                     continue
-                for event in self._parse_event(data):
+                parsed_events = self._parse_event(data)
+                if parsed_events:
+                    logger.info(f"Parsed {len(parsed_events)} events from kimi: {[e.type for e in parsed_events]}")
+                for event in parsed_events:
+                    if event.type == EventType.TEXT_DELTA and isinstance(event.data, str):
+                        _output_chars += len(event.data)
+                    elif event.type == EventType.TOOL_RESULT and isinstance(event.data, dict):
+                        _input_chars += len(str(event.data.get("content", "")))
                     await self._event_queue.put(event)
 
-            # Read stderr to extract session ID
-            stderr_data = await self.process.stderr.read()
-            stderr_text = stderr_data.decode("utf-8", errors="replace").strip()
+            # stdout drained — now collect stderr
+            stderr_text = await stderr_task
+            logger.info(f"stderr collected, length={len(stderr_text)}")
             if stderr_text:
-                # Extract session ID from "To resume this session: kimi -r <uuid>"
                 match = re.search(r'To resume this session: kimi -r ([0-9a-f-]+)', stderr_text)
                 if match:
                     self.kimi_session_id = match.group(1)
@@ -148,10 +264,28 @@ class KimiCLIAdapter(SessionInterface):
                     logger.debug(f"Kimi stderr: {stderr_text[:200]}")
 
             return_code = await self.process.wait()
+            logger.info(f"Kimi exited with code {return_code}")
             if return_code != 0:
                 logger.warning(f"Kimi exited with code {return_code}")
+                if stderr_text and "Error serializing to JSON" not in stderr_text:
+                    logger.error(f"Kimi stderr: {stderr_text[:500]}")
+                await self._event_queue.put(
+                    SessionEvent(
+                        type=EventType.ERROR,
+                        data=f"Kimi CLI exited with code {return_code}. {stderr_text[:500]}",
+                    )
+                )
+                return
 
-            # Turn is complete
+            # Turn is complete — emit estimated usage (Kimi CLI doesn't provide usage data)
+            await self._event_queue.put(SessionEvent(
+                type=EventType.USAGE,
+                data={
+                    "input_tokens": max(1, _input_chars // 4),
+                    "output_tokens": max(1, _output_chars // 4),
+                },
+            ))
+            logger.info("Pushing TURN_DONE to event queue")
             await self._event_queue.put(SessionEvent(type=EventType.TURN_DONE))
 
         except Exception as e:
@@ -159,6 +293,20 @@ class KimiCLIAdapter(SessionInterface):
             await self._event_queue.put(
                 SessionEvent(type=EventType.ERROR, data=str(e))
             )
+        finally:
+            stderr_task.cancel()
+            try:
+                await stderr_task
+            except asyncio.CancelledError:
+                pass
+            # Close stdin temp file handle on Windows
+            stdin_file = getattr(self, "_stdin_file", None)
+            if stdin_file:
+                try:
+                    stdin_file.close()
+                except Exception:
+                    pass
+                self._stdin_file = None
 
     def _parse_event(self, data: dict) -> list[SessionEvent]:
         """Parse a single kimi stream-json line into SessionEvents."""
@@ -190,6 +338,25 @@ class KimiCLIAdapter(SessionInterface):
                             events.append(SessionEvent(
                                 type=EventType.TEXT_DELTA, data=text
                             ))
+
+            # Usage metadata (if present on the assistant turn)
+            usage = data.get("usage")
+            if usage and isinstance(usage, dict):
+                logger.info(f"kimi usage raw: {usage}")
+                # Normalize to input_tokens/output_tokens regardless of source field names
+                normalized = {
+                    "input_tokens": (
+                        usage.get("input_tokens")
+                        or usage.get("prompt_tokens")
+                        or 0
+                    ),
+                    "output_tokens": (
+                        usage.get("output_tokens")
+                        or usage.get("completion_tokens")
+                        or 0
+                    ),
+                }
+                events.append(SessionEvent(type=EventType.USAGE, data=normalized))
 
             # Tool calls
             tool_calls = data.get("tool_calls", [])
@@ -271,3 +438,12 @@ class KimiCLIAdapter(SessionInterface):
                 except ProcessLookupError:
                     pass
             self.process = None
+
+        # Close stdin temp file handle on Windows
+        stdin_file = getattr(self, "_stdin_file", None)
+        if stdin_file:
+            try:
+                stdin_file.close()
+            except Exception:
+                pass
+            self._stdin_file = None

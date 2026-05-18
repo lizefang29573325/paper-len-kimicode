@@ -38,7 +38,7 @@ export function MessageList() {
   );
 }
 
-function MessageBlock({ message }: { message: Message }) {
+const MessageBlock = React.memo(function MessageBlock({ message }: { message: Message }) {
   switch (message.kind) {
     case "user":
       return (
@@ -139,7 +139,7 @@ function MessageBlock({ message }: { message: Message }) {
         </div>
       );
   }
-}
+});
 
 function Avatar({ kind }: { kind: "user" | "assistant" | "thinking" }) {
   const common = "flex h-7 w-7 shrink-0 items-center justify-center rounded-lg shadow-sm";

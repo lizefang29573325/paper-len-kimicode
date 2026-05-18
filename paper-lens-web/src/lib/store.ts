@@ -382,14 +382,14 @@ export const useStore = create<StoreState>()(
               set((s) => ({
                 sessions: updateSession(s.sessions, paper, (cur) => {
                   if (cur.currentAssistantId) {
-                    return {
-                      messages: cur.messages.map((m) =>
-                        m.id === cur.currentAssistantId && m.kind === "assistant-text"
-                          ? { ...m, text: m.text + ev.content }
-                          : m
-                      ),
-                      sessionStatus: "streaming",
-                    };
+                    const idx = cur.messages.findIndex(
+                      (m) => m.id === cur.currentAssistantId && m.kind === "assistant-text"
+                    );
+                    if (idx !== -1) {
+                      const next = [...cur.messages];
+                      next[idx] = { ...next[idx], text: next[idx].text + ev.content };
+                      return { messages: next, sessionStatus: "streaming" };
+                    }
                   }
                   const id = nextId("a");
                   const newMsg: AssistantTextMessage = {
@@ -415,13 +415,14 @@ export const useStore = create<StoreState>()(
               set((s) => ({
                 sessions: updateSession(s.sessions, paper, (cur) => {
                   if (cur.currentThinkingId) {
-                    return {
-                      messages: cur.messages.map((m) =>
-                        m.id === cur.currentThinkingId && m.kind === "thinking"
-                          ? { ...m, text: m.text + ev.content }
-                          : m
-                      ),
-                    };
+                    const idx = cur.messages.findIndex(
+                      (m) => m.id === cur.currentThinkingId && m.kind === "thinking"
+                    );
+                    if (idx !== -1) {
+                      const next = [...cur.messages];
+                      next[idx] = { ...next[idx], text: next[idx].text + ev.content };
+                      return { messages: next };
+                    }
                   }
                   const id = nextId("t");
                   const msg: ThinkingMessage = {
@@ -488,13 +489,15 @@ export const useStore = create<StoreState>()(
               if (toolId && prev.toolByRunningId[toolId]) {
                 const existingId = prev.toolByRunningId[toolId];
                 set((s) => ({
-                  sessions: updateSession(s.sessions, paper, (cur) => ({
-                    messages: cur.messages.map((m) =>
-                      m.id === existingId && m.kind === "tool"
-                        ? { ...m, input: input ?? m.input }
-                        : m
-                    ),
-                  })),
+                  sessions: updateSession(s.sessions, paper, (cur) => {
+                    const idx = cur.messages.findIndex(
+                      (m) => m.id === existingId && m.kind === "tool"
+                    );
+                    if (idx === -1) return {};
+                    const next = [...cur.messages];
+                    next[idx] = { ...next[idx], input: input ?? next[idx].input };
+                    return { messages: next };
+                  }),
                 }));
                 return;
               }
@@ -529,19 +532,21 @@ export const useStore = create<StoreState>()(
               const msgId = prev.toolByRunningId[toolId];
               if (!msgId) return;
               set((s) => ({
-                sessions: updateSession(s.sessions, paper, (cur) => ({
-                  messages: cur.messages.map((m) =>
-                    m.id === msgId && m.kind === "tool"
-                      ? {
-                          ...m,
-                          status: is_error ? "error" : "success",
-                          result: content,
-                          isError: is_error,
-                          endedAt: Date.now(),
-                        }
-                      : m
-                  ),
-                })),
+                sessions: updateSession(s.sessions, paper, (cur) => {
+                  const idx = cur.messages.findIndex(
+                    (m) => m.id === msgId && m.kind === "tool"
+                  );
+                  if (idx === -1) return {};
+                  const next = [...cur.messages];
+                  next[idx] = {
+                    ...next[idx],
+                    status: is_error ? "error" : "success",
+                    result: content,
+                    isError: is_error,
+                    endedAt: Date.now(),
+                  };
+                  return { messages: next };
+                }),
               }));
               return;
             }

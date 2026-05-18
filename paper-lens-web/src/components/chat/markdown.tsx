@@ -16,7 +16,7 @@ interface MarkdownProps {
   paperName?: string;
 }
 
-export function Markdown({ children, className, paperName }: MarkdownProps) {
+export const Markdown = React.memo(function Markdown({ children, className, paperName }: MarkdownProps) {
   const imgComponent = React.useMemo(() => {
     if (!paperName) return undefined;
     return function Img({ src, alt, ...props }: React.ImgHTMLAttributes<HTMLImageElement>) {
@@ -60,4 +60,4 @@ export function Markdown({ children, className, paperName }: MarkdownProps) {
       </ReactMarkdown>
     </div>
   );
-}
+});

@@ -5,21 +5,21 @@ Paper-Lens MCP server (stdio).
 Provides a single tool, `ask_user`, that synchronously blocks until the user
 answers via the paper-lens Web UI. Used in place of the built-in
 AskUserQuestion tool, which does NOT actually park on tool_use in
-`claude -p --input-format stream-json` mode.
+headless `--print --output-format stream-json` mode.
 
 Why MCP works where AskUserQuestion fails:
-  Claude treats MCP tool calls as truly synchronous — the assistant turn
+  The CLI treats MCP tool calls as truly synchronous — the assistant turn
   blocks until the tool returns. We exploit this by having the tool's
   HTTP request to backend block (server-side asyncio.Future) until the
   user submits an answer through the UI.
 
 Wire format:
-  claude  ──stdio JSON-RPC──>  this server
+  CLI  ──stdio JSON-RPC──>  this server
   this server  ──HTTP POST /api/mcp/ask-user──>  paper-lens-backend
   backend  (blocks on Future, emits QUESTION event to UI)
   user submits  /api/answer  →  Future completes
   HTTP POST returns with answer text
-  this server returns tool_result to claude
+  this server returns tool_result to the CLI
 """
 import json
 import os

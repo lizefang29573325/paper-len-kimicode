@@ -1,0 +1,13 @@
+File: paper-notes\形与思：熊秉明雕塑的跨文化转译及对中国传统美学的价值发现-尚荣\extracted-text.md
+  pos=1069, char=É, unicode=0xc9
+  pos=13441, char=ç, unicode=0xe7
+File: paper-notes\转译与融合-外销青花瓷-三博士图-图像研究-曾晶\extracted-text.md
+  pos=1961, char=㶉, unicode=0x3d89
+  pos=2071, char=㶉, unicode=0x3d89
+  pos=6874, char=㶉, unicode=0x3d89
+  pos=6897, char=㶉, unicode=0x3d89
+  pos=10746, char=Á, unicode=0xc1
+  pos=13023, char=ﬂ, unicode=0xfb02
+  pos=13725, char=ﬂ, unicode=0xfb02
+  pos=13912, char=ﬂ, unicode=0xfb02
+Done.

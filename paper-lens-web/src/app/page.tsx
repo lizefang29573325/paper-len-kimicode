@@ -1,7 +1,7 @@
 "use client";
 
 import * as React from "react";
-import { PanelRightOpen, PanelRightClose, FileText, Trash2, Columns2, PanelLeftClose, PanelLeftOpen } from "lucide-react";
+import { PanelRightOpen, PanelRightClose, FileText, Trash2, Columns2, PanelLeftClose, PanelLeftOpen, Compass, BookOpen } from "lucide-react";
 import {
   Dialog,
   DialogContent,
@@ -23,8 +23,9 @@ import { FilePreview } from "@/components/preview/file-preview";
 import { NotificationBanner } from "@/components/notification/notification-banner";
 import { useStore, useCurrentSession } from "@/lib/store";
 import { useSession } from "@/hooks/use-session";
-import { api, ApiError } from "@/lib/api";
+import { api, ApiError, DashboardPaper } from "@/lib/api";
 import { Mode } from "@/lib/types";
+import { DashboardView } from "@/components/dashboard/dashboard-view";
 import { toast } from "sonner";
 
 export default function Page() {
@@ -51,6 +52,7 @@ export default function Page() {
 
   const [mode, setMode] = React.useState<Mode | null>(null);
   const [input, setInput] = React.useState("");
+  const [appView, setAppView] = React.useState<"discover" | "read">("discover");
   const busy = sessionStatus === "streaming" || sessionStatus === "starting";
   const prevPaperRef = React.useRef<string | null>(null);
   const previewPanelRef = React.useRef<PanelImperativeHandle | null>(null);
@@ -174,6 +176,34 @@ export default function Page() {
     if (currentPaper) handleStart(m, input);
   }
 
+  async function handleSelectDashboardPaper(paper: DashboardPaper) {
+    // Switch to reading view for this paper
+    const paperName = paper.id;
+    setAppView("read");
+    
+    // Ensure paper is in the legacy sidebar list (download PDF if needed)
+    if (paper.pdf_path) {
+      try {
+        // Try to load paper detail to trigger sidebar refresh
+        await api.getPaperDetail(paperName);
+      } catch {
+        // Paper may not exist in paper-notes yet; that's ok
+      }
+    }
+    
+    // Start a chat session for this paper
+    try {
+      resetSession(paperName);
+      const { session_id } = await api.startSession(paperName, "chat", {
+        message: `我想了解这篇论文：${paper.title}\n\n论文摘要：${paper.abstract?.slice(0, 800) || "暂无摘要"}`,
+      });
+      startSession(paperName, session_id);
+      pushUser(paperName, `开始阅读：${paper.title}`);
+    } catch (e) {
+      toast.error("启动阅读失败", { description: String(e) });
+    }
+  }
+
   return (
     <div className="flex h-screen w-full overflow-hidden">
       {!sidebarCollapsed && <AppSidebar />}
@@ -215,14 +245,37 @@ export default function Page() {
                       <PanelLeftClose className="h-3.5 w-3.5" />
                     </Button>
                   )}
-                  {currentPaper ? (
-                    <span className="flex items-center gap-2 pl-1">
+                  
+                  {/* View switcher */}
+                  <div className="ml-1 flex rounded-md border border-border/60 bg-background p-0.5">
+                    <button
+                      onClick={() => setAppView("discover")}
+                      className={`flex items-center gap-1 rounded-sm px-2 py-1 text-[11px] transition-colors ${
+                        appView === "discover" ? "bg-primary text-primary-foreground" : "text-muted-foreground hover:text-foreground"
+                      }`}
+                    >
+                      <Compass className="h-3 w-3" />
+                      发现
+                    </button>
+                    <button
+                      onClick={() => setAppView("read")}
+                      className={`flex items-center gap-1 rounded-sm px-2 py-1 text-[11px] transition-colors ${
+                        appView === "read" ? "bg-primary text-primary-foreground" : "text-muted-foreground hover:text-foreground"
+                      }`}
+                    >
+                      <BookOpen className="h-3 w-3" />
+                      阅读
+                    </button>
+                  </div>
+                  
+                  {appView === "read" && currentPaper ? (
+                    <span className="flex items-center gap-2 pl-2">
                       <FileText className="h-3.5 w-3.5" />
                       <span className="font-mono text-[11px]">{currentPaper}</span>
                     </span>
-                  ) : (
-                    <span className="pl-1">未选择论文</span>
-                  )}
+                  ) : appView === "read" ? (
+                    <span className="pl-2">未选择论文</span>
+                  ) : null}
                 </div>
                 <div className="flex items-center gap-1.5">
                   {messages.length > 0 && (
@@ -286,31 +339,37 @@ export default function Page() {
                 </div>
               </div>
 
-              <PlanPanel />
-              <NotificationBanner />
-
-              {messages.length === 0 ? (
-                <EmptyState hasPaper={!!currentPaper} />
+              {appView === "discover" ? (
+                <DashboardView onSelectPaper={handleSelectDashboardPaper} />
               ) : (
-                <MessageList />
-              )}
+                <>
+                  <PlanPanel />
+                  <NotificationBanner />
 
-              <div className="shrink-0 border-t border-border/60 bg-card/30 backdrop-blur">
-                <div className="mx-auto w-full max-w-3xl space-y-3 px-6 py-4">
-                  <ModeSwitcher
-                    value={mode}
-                    onChange={handleModeClick}
-                    disabled={!currentPaper || busy}
-                  />
-                  <ChatInput
-                    value={input}
-                    onChange={setInput}
-                    onSubmit={handleSend}
-                    busy={busy}
-                    onStop={handleStop}
-                  />
-                </div>
-              </div>
+                  {messages.length === 0 ? (
+                    <EmptyState hasPaper={!!currentPaper} />
+                  ) : (
+                    <MessageList />
+                  )}
+
+                  <div className="shrink-0 border-t border-border/60 bg-card/30 backdrop-blur">
+                    <div className="mx-auto w-full max-w-3xl space-y-3 px-6 py-4">
+                      <ModeSwitcher
+                        value={mode}
+                        onChange={handleModeClick}
+                        disabled={!currentPaper || busy}
+                      />
+                      <ChatInput
+                        value={input}
+                        onChange={setInput}
+                        onSubmit={handleSend}
+                        busy={busy}
+                        onStop={handleStop}
+                      />
+                    </div>
+                  </div>
+                </>
+              )}
             </div>
           </ResizablePanel>
 

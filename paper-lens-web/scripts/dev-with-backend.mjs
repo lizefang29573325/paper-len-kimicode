@@ -25,7 +25,13 @@ async function backendIsAlive() {
 }
 
 function spawnBackend() {
-  const venvPython = resolve(backendDir, ".venv", "bin", "python");
+  const isWin = process.platform === "win32";
+  const venvPython = resolve(
+    backendDir,
+    ".venv",
+    isWin ? "Scripts" : "bin",
+    isWin ? "python.exe" : "python"
+  );
   const child = spawn(venvPython, ["server.py"], {
     cwd: backendDir,
     env: {

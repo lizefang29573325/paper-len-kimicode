@@ -1,5 +1,36 @@
 import { Paper, PaperDetail, Mode } from "./types";
 
+export interface DashboardPaper {
+  id: string;
+  title: string;
+  abstract: string;
+  authors: string[];
+  categories: string[];
+  source_url: string;
+  pdf_path: string | null;
+  published_at: string | null;
+  created_at: string | null;
+  liked: boolean;
+  bookmarked: boolean;
+  view_count: number;
+}
+
+export interface ChatMessage {
+  id: number;
+  session_id: string;
+  paper_id: string;
+  role: string;
+  content: string;
+  created_at: string;
+}
+
+export interface UserPreferences {
+  id: number;
+  interests: string[];
+  categories: string[];
+  updated_at: string | null;
+}
+
 export const BACKEND_BASE =
   typeof window !== "undefined"
     ? (process.env.NEXT_PUBLIC_BACKEND_URL ?? "")
@@ -93,6 +124,16 @@ export const api = {
     });
   },
 
+  async resumeSession(paperName: string, cliSessionId: string) {
+    const fd = new FormData();
+    fd.append("paper_name", paperName);
+    fd.append("cli_session_id", cliSessionId);
+    return jsonFetch<{ session_id: string; resumed: boolean }>("/api/resume-session", {
+      method: "POST",
+      body: fd,
+    });
+  },
+
   async sendAnswer(sessionId: string, answers: Record<string, string | string[]>) {
     return jsonFetch<{ ok: boolean }>(`/api/answer/${sessionId}`, {
       method: "POST",
@@ -134,5 +175,104 @@ export const api = {
     const fd = new FormData();
     fd.append("api_key", apiKey);
     return jsonFetch("/api/config", { method: "POST", body: fd });
+  },
+
+  // ── Dashboard v2.0 APIs ─────────────────────────────────────────────
+
+  async listPapersDb(opts: {
+    search?: string;
+    categories?: string;
+    liked_only?: boolean;
+    bookmarked_only?: boolean;
+    recent_days?: number | null;
+  } = {}): Promise<{ papers: DashboardPaper[] }> {
+    const params = new URLSearchParams();
+    if (opts.search) params.set("search", opts.search);
+    if (opts.categories) params.set("categories", opts.categories);
+    if (opts.liked_only) params.set("liked_only", "true");
+    if (opts.bookmarked_only) params.set("bookmarked_only", "true");
+    if (opts.recent_days != null) params.set("recent_days", String(opts.recent_days));
+    return jsonFetch(`/api/papers-db?${params.toString()}`);
+  },
+
+  async getPaperDb(paperId: string): Promise<DashboardPaper> {
+    return jsonFetch(`/api/papers-db/${encodeURIComponent(paperId)}`);
+  },
+
+  async interactPaper(paperId: string, type: "like" | "bookmark" | "view" | "dismiss") {
+    return jsonFetch<{ interaction: unknown; paper: DashboardPaper }>(
+      `/api/papers-db/${encodeURIComponent(paperId)}/interact`,
+      {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ type }),
+      }
+    );
+  },
+
+  async crawlPapers(categories?: string[], max_results?: number) {
+    return jsonFetch<{ success: boolean; count: number; papers: DashboardPaper[] }>(
+      "/api/papers-db/crawl",
+      {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ categories, max_results }),
+      }
+    );
+  },
+
+  async importArxiv(arxivId: string): Promise<DashboardPaper> {
+    return jsonFetch("/api/papers-db/import-arxiv", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ arxiv_id: arxivId }),
+    });
+  },
+
+  async deletePaperDb(paperId: string) {
+    return jsonFetch<{ ok: boolean }>(`/api/papers-db/${encodeURIComponent(paperId)}`, {
+      method: "DELETE",
+    });
+  },
+
+  async getRecommendations(limit?: number): Promise<{ papers: DashboardPaper[] }> {
+    const params = new URLSearchParams();
+    if (limit != null) params.set("limit", String(limit));
+    return jsonFetch(`/api/recommendations?${params.toString()}`);
+  },
+
+  async getUserPreferences(): Promise<UserPreferences> {
+    return jsonFetch("/api/user/preferences");
+  },
+
+  async updateUserPreferences(payload: { interests?: string[]; categories?: string[] }) {
+    return jsonFetch<UserPreferences>("/api/user/preferences", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify(payload),
+    });
+  },
+
+  async getChatHistory(paperId?: string, sessionId?: string): Promise<{ history: ChatMessage[] }> {
+    const params = new URLSearchParams();
+    if (paperId) params.set("paper_id", paperId);
+    if (sessionId) params.set("session_id", sessionId);
+    return jsonFetch(`/api/chat-history?${params.toString()}`);
+  },
+
+  async saveChatMessage(sessionId: string, paperId: string, role: string, content: string) {
+    return jsonFetch<ChatMessage>("/api/chat-history", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ session_id: sessionId, paper_id: paperId, role, content }),
+    });
+  },
+
+  async clearChatHistory(paperId?: string) {
+    const params = new URLSearchParams();
+    if (paperId) params.set("paper_id", paperId);
+    return jsonFetch<{ cleared: number }>(`/api/chat-history?${params.toString()}`, {
+      method: "DELETE",
+    });
   },
 };

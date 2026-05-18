@@ -1,0 +1,12 @@
+{
+  "permissions": {
+    "allow": [
+      "Read(//c/Users/Lizefang/.kimi/**)",
+      "Read(//c/Users/Lizefang/AppData/Roaming/**)",
+      "Bash(.venv/Scripts/python.exe -c \"import server\")",
+      "Bash(netstat -ano)",
+      "Bash(cmd /c \"netstat -ano | findstr 8765\")",
+      "Bash(cmd *)"
+    ]
+  }
+}
