@@ -67,14 +67,27 @@ class KimiCLIAdapter(SessionInterface):
         self._event_queue: asyncio.Queue[SessionEvent] = asyncio.Queue()
         self._reader_task: asyncio.Task | None = None
         self._subscribers: int = 0
+        self._input_tokens: int = 0
+        self._output_tokens: int = 0
+
+    @staticmethod
+    def _estimate_tokens(text: str) -> int:
+        """Rough token estimation: CJK chars ≈ 1 token, others ≈ 1 per 2 chars."""
+        if not text:
+            return 0
+        chinese = sum(1 for ch in text if "\u4e00" <= ch <= "\u9fff")
+        return chinese + (len(text) - chinese) // 2
 
     async def start(self, prompt: str) -> str:
         self.session_id = str(uuid4())
+        self._input_tokens = self._estimate_tokens(prompt)
+        self._output_tokens = 0
         await self._spawn_kimi(prompt)
         return self.session_id
 
     async def send_message(self, message: str) -> None:
         """Send a follow-up user message by spawning a resumed kimi process."""
+        self._input_tokens += self._estimate_tokens(message)
         await self._spawn_kimi(message, resume=True)
 
     async def events(self) -> AsyncIterator[SessionEvent]:
@@ -213,8 +226,6 @@ class KimiCLIAdapter(SessionInterface):
 
         stderr_task = asyncio.create_task(_read_stderr())
         stderr_text = ""
-        _input_chars = 0   # tool results (input to model)
-        _output_chars = 0  # assistant text (output from model)
 
         try:
             async for raw_line in self.process.stdout:
@@ -246,10 +257,8 @@ class KimiCLIAdapter(SessionInterface):
                 if parsed_events:
                     logger.info(f"Parsed {len(parsed_events)} events from kimi: {[e.type for e in parsed_events]}")
                 for event in parsed_events:
-                    if event.type == EventType.TEXT_DELTA and isinstance(event.data, str):
-                        _output_chars += len(event.data)
-                    elif event.type == EventType.TOOL_RESULT and isinstance(event.data, dict):
-                        _input_chars += len(str(event.data.get("content", "")))
+                    if event.type == EventType.TOOL_RESULT and isinstance(event.data, dict):
+                        self._input_tokens += self._estimate_tokens(str(event.data.get("content", "")))
                     await self._event_queue.put(event)
 
             # stdout drained — now collect stderr
@@ -281,8 +290,8 @@ class KimiCLIAdapter(SessionInterface):
             await self._event_queue.put(SessionEvent(
                 type=EventType.USAGE,
                 data={
-                    "input_tokens": max(1, _input_chars // 4),
-                    "output_tokens": max(1, _output_chars // 4),
+                    "input_tokens": max(0, self._input_tokens),
+                    "output_tokens": max(0, self._output_tokens),
                 },
             ))
             logger.info("Pushing TURN_DONE to event queue")
@@ -338,6 +347,7 @@ class KimiCLIAdapter(SessionInterface):
                             events.append(SessionEvent(
                                 type=EventType.TEXT_DELTA, data=text
                             ))
+                            self._output_tokens += self._estimate_tokens(text)
 
             # Usage metadata (if present on the assistant turn)
             usage = data.get("usage")
